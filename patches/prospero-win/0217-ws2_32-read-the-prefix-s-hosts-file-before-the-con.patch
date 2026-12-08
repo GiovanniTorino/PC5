@@ -1,0 +1,442 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Your Name <you@example.com>
+Date: Tue, 8 Dec 2026 12:00:00 +0000
+Subject: [PATCH] ws2_32: read the prefix's hosts file before the console's
+ resolver
+
+- ws2_32.prx answered numeric addresses and the local names itself and sent
+  every other dotted name to the console's resolver, so a title could only
+  reach servers the PS5's DNS knows. The prefix's
+  `drive_c/windows/system32/drivers/etc/hosts` was never read, and a game
+  pointed at a community server through it (PES 2010 online) failed at
+  `gethostbyname` with "host not found".
+- `pw_lookup` now asks that file first. The path is
+  `$WINEPREFIX/drive_c/windows/system32/drivers/etc/hosts` (the launcher sets
+  `WINEPREFIX` before Wine starts, in the same process); with no `WINEPREFIX`
+  nothing changes.
+- A listed name is answered from the file ahead of the negative cache, the
+  resolver and the dotted-name rule, so a name without a dot works if it is
+  listed and only then. The file is read on each lookup that gets that far, so
+  an edit takes effect at once.
+- One address per family, the first listed, IPv4 first. AF_INET6 with
+  AI_V4MAPPED is answered as the resolver answers it (the IPv6 address, or the
+  IPv4 one as `::ffff:a.b.c.d`, first with AI_ALL). A listed name with no
+  address in the family asked for is EAI_NONAME and is not passed on, so a
+  hosts override is never mixed with a real DNS answer. AI_NUMERICHOST still
+  refuses names.
+- `address name [alias...]` lines, `#` comments, tabs or spaces, CRLF, and a
+  UTF-8 byte order mark (Notepad writes one). A line over 1023 bytes is
+  skipped whole. Names compare in any letter case.
+- `test_hosts_file` and `test_hosts_default_path` cover it, with a hook
+  (`pw_ws2_32_hosts_path`) the host test points at a fixture; the other
+  tests run with it off. Not run on a console yet.
+---
+ docs/WINE_PS5_BUILD.md        |   7 +-
+ tests/test_pw_ws2_32_libc.c   | 200 ++++++++++++++++++++++++++++++++++
+ wine/ps5/pw_ws2_32_libc.c     | 113 ++++++++++++++++++-
+ wine/ps5/pw_ws2_32_resolver.h |   6 +
+ 4 files changed, 324 insertions(+), 2 deletions(-)
+
+diff --git a/docs/WINE_PS5_BUILD.md b/docs/WINE_PS5_BUILD.md
+index 28f97f6..a809248 100644
+--- a/docs/WINE_PS5_BUILD.md
++++ b/docs/WINE_PS5_BUILD.md
+@@ -1301,7 +1301,12 @@ The runtime is staged beside the title:
+   believe it is online. A dotted name the console did not know, or did not
+   answer for in time, is not found either, and is remembered for 5 s (16
+   names, per address family) so asking again does not block on another
+-  lookup. DNS answers are not authenticated, as for any client on a LAN;
++  lookup. A name listed in the prefix's hosts file,
++  `$WINEPREFIX/drive_c/windows/system32/drivers/etc/hosts` (`WINEPREFIX` is
++  set by the launcher before Wine starts), is answered from it before any of
++  that, a name without a dot too, so a title can be pointed at a server the
++  console's DNS does not know; a listed name with no address in the family
++  asked for is not found, and is not passed on. DNS answers are not authenticated, as for any client on a LAN;
+   what a program then trusts rests on TLS validation, schannel's
+   (`secur32.prx`) with crypt32's root store, see [TLS](#tls). A service
+   must be a port number. `ws2_32.prx` therefore needs `libSceNet.sprx`;
+diff --git a/tests/test_pw_ws2_32_libc.c b/tests/test_pw_ws2_32_libc.c
+index 9c116e0..fe69a72 100644
+--- a/tests/test_pw_ws2_32_libc.c
++++ b/tests/test_pw_ws2_32_libc.c
+@@ -7,9 +7,11 @@
+ #include <netdb.h>
+ #include <netinet/in.h>
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <string.h>
+ #include <strings.h>
+ #include <sys/socket.h>
++#include <sys/stat.h>
+ #include <unistd.h>
+ 
+ int *__h_errno(void);
+@@ -494,8 +496,204 @@ static void test_hostent(void)
+     assert(!gethostbyaddr(&address, 3, AF_INET) && *__h_errno() == NO_RECOVERY);
+ }
+ 
++/* The prefix's hosts file: a name listed in it is answered from it, ahead of
++ * the backend and the negative cache, and ahead of the dotted-name rule. */
++static const char *hosts_path_value;
++static const char *fake_hosts_path(void) { return hosts_path_value; }
++
++static void write_hosts(const char *path, const char *content, size_t size)
++{
++    FILE *file = fopen(path, "wb");
++    assert(file && fwrite(content, 1, size, file) == size && !fclose(file));
++}
++
++static void test_hosts_file(void)
++{
++    static const char hosts[] =
++        "\xEF\xBB\xBF" "10.3.3.3 bom.community.net\r\n"            /* a Notepad file: BOM, CRLF, tabs */
++        "# comments\r\n"
++        "\r\n"
++        "10.0.0.5\tpes.community.net  Alias.Community.Net # trailing comment\r\n"
++        "10.0.0.6 pes.community.net\r\n"                     /* a second A record: the first wins */
++        "2001:db8::7 dual.community.net\r\n"
++        "10.0.0.7 dual.community.net\r\n"
++        "2001:db8::8 six.community.net\r\n"
++        "10.1.2.3 lanserver\r\n"                              /* a single-label name */
++        "10.9.9.9 example.com\r\n"                            /* overrides the backend */
++        "# 10.8.8.8 commented.community.net\n"
++        "not-an-address ignored.community.net\n"
++        "10.4.4.4 last.community.net";                        /* no final newline */
++    char path[] = "/tmp/pw_hosts_test_XXXXXX";
++    struct addrinfo hints = {0}, *info;
++    struct hostent *host;
++    int fd = mkstemp(path);
++
++    assert(fd >= 0);
++    close(fd);
++    pw_ws2_32_resolve = fake_resolve;
++    pw_ws2_32_now = fake_clock;
++    pw_ws2_32_hosts_path = fake_hosts_path;
++    hosts_path_value = path;
++    write_hosts(path, hosts, sizeof(hosts) - 1);
++    backend_calls = 0;
++
++    /* Listed names: the first address per family, any case, any alias. */
++    assert(!getaddrinfo("pes.community.net", "80", NULL, &info));
++    assert(count(info) == 2 && info->ai_family == AF_INET && !strcmp(text(info), "10.0.0.5") && port(info) == 80);
++    freeaddrinfo(info);
++    assert(!getaddrinfo("ALIAS.community.NET", NULL, NULL, &info) && !strcmp(text(info), "10.0.0.5"));
++    freeaddrinfo(info);
++    assert(!getaddrinfo("last.community.net", NULL, NULL, &info) && !strcmp(text(info), "10.4.4.4"));
++    freeaddrinfo(info);
++    /* A single-label name works when it is listed, and only then. */
++    assert(!getaddrinfo("lanserver", NULL, NULL, &info) && !strcmp(text(info), "10.1.2.3"));
++    freeaddrinfo(info);
++    assert(getaddrinfo("unlisted", NULL, NULL, &info) == EAI_NONAME && !info);
++    /* It wins over the backend, and the backend is never asked. */
++    assert(!getaddrinfo("example.com", NULL, NULL, &info) && !strcmp(text(info), "10.9.9.9") && count(info) == 2);
++    freeaddrinfo(info);
++    assert(backend_calls == 0);
++    /* gethostbyname is IPv4 and goes through it. */
++    host = gethostbyname("pes.community.net");
++    assert(host && host->h_addrtype == AF_INET && !memcmp(host->h_addr_list[0], "\x0a\0\0\x05", 4));
++    /* IPv6 first? No: IPv4 first when both are listed, whatever the file's order. */
++    assert(!getaddrinfo("dual.community.net", NULL, &(struct addrinfo){ .ai_socktype = SOCK_STREAM }, &info));
++    assert(count(info) == 2 && info->ai_family == AF_INET && !strcmp(text(info), "10.0.0.7") &&
++           info->ai_next->ai_family == AF_INET6 && !strcmp(text(info->ai_next), "2001:db8::7"));
++    freeaddrinfo(info);
++    /* The family asked for filters; a listed name with none in that family
++     * is not found, and is not passed on to the backend. */
++    hints = (struct addrinfo){ .ai_family = AF_INET6, .ai_socktype = SOCK_STREAM };
++    assert(!getaddrinfo("dual.community.net", NULL, &hints, &info) && count(info) == 1 &&
++           !strcmp(text(info), "2001:db8::7"));
++    freeaddrinfo(info);
++    assert(getaddrinfo("pes.community.net", NULL, &hints, &info) == EAI_NONAME && !info);
++    hints.ai_family = AF_INET;
++    assert(getaddrinfo("six.community.net", NULL, &hints, &info) == EAI_NONAME && !info);
++    assert(!gethostbyname("six.community.net") && *__h_errno() == HOST_NOT_FOUND);
++    /* AI_V4MAPPED, as the resolver answers it: an IPv4-only name comes back
++     * as ::ffff:a.b.c.d; with both families only the IPv6 address, or with
++     * AI_ALL the mapped IPv4 one first and then the IPv6 one. */
++    hints = (struct addrinfo){ .ai_family = AF_INET6, .ai_socktype = SOCK_STREAM, .ai_flags = AI_V4MAPPED };
++    assert(!getaddrinfo("pes.community.net", NULL, &hints, &info) && count(info) == 1 &&
++           info->ai_family == AF_INET6 && !strcmp(text(info), "::ffff:10.0.0.5"));
++    freeaddrinfo(info);
++    assert(!getaddrinfo("dual.community.net", NULL, &hints, &info) && count(info) == 1 &&
++           !strcmp(text(info), "2001:db8::7"));
++    freeaddrinfo(info);
++    hints.ai_flags = AI_V4MAPPED | AI_ALL;
++    assert(!getaddrinfo("dual.community.net", NULL, &hints, &info) && count(info) == 2 &&
++           !strcmp(text(info), "::ffff:10.0.0.7") && !strcmp(text(info->ai_next), "2001:db8::7"));
++    freeaddrinfo(info);
++    assert(backend_calls == 0);
++    /* The first line, after the BOM, is read. */
++    assert(!getaddrinfo("bom.community.net", NULL, NULL, &info) && !strcmp(text(info), "10.3.3.3"));
++    freeaddrinfo(info);
++    /* Comments and lines that start with no address do not list anything. */
++    assert(getaddrinfo("commented.community.net", NULL, NULL, &info) == EAI_NONAME && !info);
++    assert(getaddrinfo("ignored.community.net", NULL, NULL, &info) == EAI_NONAME && !info);
++    assert(getaddrinfo("comments", NULL, NULL, &info) == EAI_NONAME && !info);
++    assert(backend_calls == 2);                  /* only the two dotted names went on, as before */
++    /* AI_NUMERICHOST still refuses a name, listed or not. */
++    hints = (struct addrinfo){ .ai_flags = AI_NUMERICHOST };
++    assert(getaddrinfo("pes.community.net", NULL, &hints, &info) == EAI_NONAME && !info);
++    /* localhost and the local name are not the file's to answer. */
++    assert(!getaddrinfo("localhost", NULL, NULL, &info) && !strcmp(text(info), "127.0.0.1")); freeaddrinfo(info);
++
++    /* It wins over the negative cache, and an edit takes effect at once. */
++    assert(getaddrinfo("later.community.net", NULL, NULL, &info) == EAI_NONAME);
++    write_hosts(path, "10.7.7.7 later.community.net\n", 28);
++    assert(!getaddrinfo("later.community.net", NULL, NULL, &info) && !strcmp(text(info), "10.7.7.7"));
++    freeaddrinfo(info);
++    assert(getaddrinfo("pes.community.net", NULL, NULL, &info) == EAI_NONAME);   /* no longer listed */
++
++    /* A line longer than the reader's buffer is skipped whole, and the next
++     * line is read as a line. */
++    {
++        static char big[4096];
++        int n = snprintf(big, sizeof(big), "10.5.5.5 ");
++        memset(big + n, 'a', 3000);
++        n += 3000;
++        n += snprintf(big + n, sizeof(big) - n, " tail.community.net\n10.6.6.6 after.community.net\n");
++        write_hosts(path, big, n);
++        assert(getaddrinfo("tail.community.net", NULL, NULL, &info) == EAI_NONAME);
++        assert(!getaddrinfo("after.community.net", NULL, NULL, &info) && !strcmp(text(info), "10.6.6.6"));
++        freeaddrinfo(info);
++    }
++
++    /* No file, no path, an empty path: the backend as before. */
++    unlink(path);
++    backend_calls = 0;
++    assert(getaddrinfo("nofile.community.net", NULL, NULL, &info) == EAI_NONAME && backend_calls == 1);
++    hosts_path_value = NULL;
++    assert(!getaddrinfo("example.com", NULL, NULL, &info) && !strcmp(text(info), "93.184.216.34"));
++    freeaddrinfo(info);
++    pw_ws2_32_hosts_path = NULL;
++    assert(!getaddrinfo("example.com", NULL, NULL, &info) && !strcmp(text(info), "93.184.216.34"));
++    freeaddrinfo(info);
++    pw_ws2_32_resolve = NULL;
++}
++
++/* The default path: $WINEPREFIX/drive_c/windows/system32/drivers/etc/hosts,
++ * as the launcher's setenv("WINEPREFIX", ...) leaves it. */
++static const char *(*default_hosts_path)(void);
++
++static void test_hosts_default_path(void)
++{
++    char root[] = "/tmp/pw_prefix_test_XXXXXX", dir[512], path[600];
++    struct addrinfo *info;
++    const char *old = getenv("WINEPREFIX");
++    char saved[600] = "";
++    int i;
++    const char *parts[] = { "drive_c", "windows", "system32", "drivers", "etc" };
++
++    assert(default_hosts_path && mkdtemp(root));
++    if (old)
++        snprintf(saved, sizeof(saved), "%s", old);
++    snprintf(dir, sizeof(dir), "%s", root);
++    for (i = 0; i < 5; i++) {
++        size_t n = strlen(dir);
++        snprintf(dir + n, sizeof(dir) - n, "/%s", parts[i]);
++        assert(!mkdir(dir, 0700));
++    }
++    snprintf(path, sizeof(path), "%s/hosts", dir);
++    write_hosts(path, "10.2.2.2 prefix.community.net\n", 30);
++
++    pw_ws2_32_hosts_path = default_hosts_path;
++    pw_ws2_32_resolve = fake_resolve;
++    pw_ws2_32_now = fake_clock;
++    backend_calls = 0;
++    unsetenv("WINEPREFIX");
++    assert(!default_hosts_path());
++    assert(getaddrinfo("prefix.community.net", NULL, NULL, &info) == EAI_NONAME && backend_calls == 1);
++    setenv("WINEPREFIX", "", 1);
++    assert(!default_hosts_path());
++    setenv("WINEPREFIX", root, 1);
++    assert(default_hosts_path() && !strcmp(default_hosts_path(), path));
++    fake_now += 60;                               /* past the negative cache */
++    assert(!getaddrinfo("prefix.community.net", NULL, NULL, &info) && !strcmp(text(info), "10.2.2.2"));
++    freeaddrinfo(info);
++    assert(backend_calls == 1);
++
++    if (old)
++        setenv("WINEPREFIX", saved, 1);
++    else
++        unsetenv("WINEPREFIX");
++    pw_ws2_32_hosts_path = NULL;
++    pw_ws2_32_resolve = NULL;
++    unlink(path);
++    for (i = 4; i >= 0; i--) {
++        rmdir(dir);
++        *strrchr(dir, '/') = 0;
++    }
++    rmdir(root);
++}
++
+ int main(void)
+ {
++    /* The other tests run without a hosts file. */
++    default_hosts_path = pw_ws2_32_hosts_path;
++    pw_ws2_32_hosts_path = NULL;
+     test_numeric();
+     test_null_host();
+     test_local_names();
+@@ -507,6 +705,8 @@ int main(void)
+     test_resolver_backend();
+     test_negative_cache();
+     test_v4mapped();
++    test_hosts_file();
++    test_hosts_default_path();
+     puts("pw_ws2_32_libc: ok");
+     return 0;
+ }
+diff --git a/wine/ps5/pw_ws2_32_libc.c b/wine/ps5/pw_ws2_32_libc.c
+index 87f9a79..cc73422 100644
+--- a/wine/ps5/pw_ws2_32_libc.c
++++ b/wine/ps5/pw_ws2_32_libc.c
+@@ -30,7 +30,13 @@
+  * again is answered at once instead of blocking on another lookup. There
+  * is no positive cache, and one address per family is returned, the one
+  * libSceNet gives, so a program does not fail over between a host's
+- * several A records. DNS answers are not authenticated, as for any client
++ * several A records. A name listed in the prefix's hosts file
++ * (drive_c/windows/system32/drivers/etc/hosts under WINEPREFIX) is answered
++ * from it first, before the negative cache and the console's resolver, and
++ * whatever its length: it is the one way to point a program at a server the
++ * console's DNS does not know, as on Windows. A listed name that has no
++ * address in the family asked for is EAI_NONAME, not passed on. DNS answers
++ * are not authenticated, as for any client
+  * on a LAN: what a program then trusts comes from TLS validation
+  * (secur32.prx and crypt32's root store). There is no services database,
+  * so a service must be a port number. inet_pton and inet_ntop are the
+@@ -302,6 +308,106 @@ static int pw_resolve_mapped(const char *node, int flags, struct pw_ws2_address
+     return error4 && error4 != EAI_NONAME ? error4 : error6 ? error6 : EAI_NONAME;
+ }
+ 
++/* The prefix's hosts file, consulted before any resolver. The path is a hook
++ * so the host test can point it at a fixture; by default it is
++ * $WINEPREFIX/drive_c/windows/system32/drivers/etc/hosts (WINEPREFIX is set
++ * by the launcher before Wine starts, in this process), and without a
++ * WINEPREFIX there is no hosts file. */
++static const char *pw_default_hosts_path(void)
++{
++    static _Thread_local char path[1024];
++    const char *prefix = getenv("WINEPREFIX");
++
++    if (!prefix || !*prefix)
++        return NULL;
++    if (snprintf(path, sizeof(path), "%s/drive_c/windows/system32/drivers/etc/hosts", prefix) >=
++        (int)sizeof(path))
++        return NULL;
++    return path;
++}
++
++const char *(*pw_ws2_32_hosts_path)(void) = pw_default_hosts_path;
++
++/* Looks NAME up in the hosts file. Returns 1 when the name is listed (for
++ * any family) and fills ADDRESSES and COUNT with its address for FAMILY,
++ * IPv4 first, one per family, the first listed; COUNT is 0 when it is listed
++ * but has none in that family. AF_INET6 with AI_V4MAPPED is answered as the
++ * resolver is (pw_resolve_mapped): the IPv6 address when there is one, else,
++ * or first with AI_ALL, the IPv4 one as ::ffff:a.b.c.d. Returns 0 when there is no file or the name
++ * is not in it. A line is an address, then names, '#' starting a comment;
++ * a UTF-8 byte order mark (Notepad's) and CRLF line ends are accepted. */
++static int pw_hosts_lookup(const char *name, int family, int flags, struct pw_ws2_address addresses[2], int *count)
++{
++    struct pw_ws2_address v4 = {0}, v6 = {0};
++    int have4 = 0, have6 = 0, listed = 0, first = 1, skipping = 0;
++    const char *path = pw_ws2_32_hosts_path ? pw_ws2_32_hosts_path() : NULL;
++    char line[1024];
++    FILE *file;
++
++    *count = 0;
++    if (!path || !*name || !(file = fopen(path, "r")))
++        return 0;
++    while (fgets(line, sizeof(line), file)) {
++        size_t length = strlen(line);
++        /* A line longer than the buffer: what is past it is not a line. */
++        int continued = !(length && line[length - 1] == '\n') && !feof(file);
++        char *text = line, *save = NULL, *token, *hash;
++        unsigned char bytes[sizeof(struct in6_addr)];
++        int address_family;
++
++        if (skipping) {
++            skipping = continued;
++            continue;
++        }
++        skipping = continued;
++        if (first && !strncmp(text, "\xEF\xBB\xBF", 3))
++            text += 3;
++        first = 0;
++        if ((hash = strchr(text, '#')))
++            *hash = 0;
++        if (!(token = strtok_r(text, " \t\r\n", &save)))
++            continue;
++        if (inet_pton(AF_INET, token, bytes) == 1)
++            address_family = AF_INET;
++        else if (inet_pton(AF_INET6, token, bytes) == 1)
++            address_family = AF_INET6;
++        else
++            continue;
++        while ((token = strtok_r(NULL, " \t\r\n", &save))) {
++            if (strcasecmp(token, name))
++                continue;
++            listed = 1;
++            if (address_family == AF_INET && !have4) {
++                v4.family = AF_INET;
++                memcpy(v4.bytes, bytes, sizeof(struct in_addr));
++                have4 = 1;
++            } else if (address_family == AF_INET6 && !have6) {
++                v6.family = AF_INET6;
++                memcpy(v6.bytes, bytes, sizeof(struct in6_addr));
++                have6 = 1;
++            }
++            break;
++        }
++    }
++    fclose(file);
++    if (!listed)
++        return 0;
++    if (family == AF_INET6 && (flags & AI_V4MAPPED)) {
++        if (have4 && (!have6 || (flags & AI_ALL))) {
++            addresses[*count] = v4;
++            pw_map_v4(&addresses[(*count)++]);
++        }
++        if (have6)
++            addresses[(*count)++] = v6;
++        return 1;
++    }
++    if (family != AF_INET6 && have4)
++        addresses[(*count)++] = v4;
++    if (family != AF_INET && have6)
++        addresses[(*count)++] = v6;
++    return 1;
++}
++
+ /* The addresses NODE stands for in FAMILY, IPv4 first: that is what a
+  * title's sockets use. */
+ static int pw_lookup(const char *node, int family, int flags, struct pw_ws2_address addresses[2], int *count)
+@@ -325,6 +431,11 @@ static int pw_lookup(const char *node, int family, int flags, struct pw_ws2_addr
+         if (flags & AI_NUMERICHOST)
+             return EAI_NONAME;
+         if (!pw_is_local_name(node)) {
++            /* The prefix's hosts file wins over the negative cache and the
++             * resolver, and over the dotted-name rule below, so an edit of
++             * it takes effect at once. */
++            if (pw_hosts_lookup(node, family, flags, addresses, count))
++                return *count ? 0 : EAI_NONAME;
+             /* Only a dotted name is asked of the resolver (see the top). */
+             if (!*node || !strchr(node, '.') || !pw_ws2_32_resolve)
+                 return EAI_NONAME;
+diff --git a/wine/ps5/pw_ws2_32_resolver.h b/wine/ps5/pw_ws2_32_resolver.h
+index 6fc1988..f025fee 100644
+--- a/wine/ps5/pw_ws2_32_resolver.h
++++ b/wine/ps5/pw_ws2_32_resolver.h
+@@ -15,6 +15,12 @@ struct pw_ws2_address {
+  * on the console it is the libSceNet backend. */
+ extern int (*pw_ws2_32_resolve)(const char *name, int family, struct pw_ws2_address answers[2], int *count);
+ 
++/* The path of the prefix's hosts file, or NULL when there is none. By
++ * default $WINEPREFIX/drive_c/windows/system32/drivers/etc/hosts; the host
++ * test installs its own. A name listed in it is answered from it before
++ * the backend is asked. */
++extern const char *(*pw_ws2_32_hosts_path)(void);
++
+ /* A name the backend did not know is not asked again for this long. */
+ #define PW_WS2_32_NEGATIVE_SECONDS 5
+ 
